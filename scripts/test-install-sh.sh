@@ -8,6 +8,11 @@ set -uo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
+# The installer's own address is the real one. A curl or wget these tests fail to replace asks a
+# port of this machine nobody listens on, not the release server.
+export {http,https,all}_proxy=http://127.0.0.1:1 {HTTP,HTTPS,ALL}_PROXY=http://127.0.0.1:1
+unset no_proxy NO_PROXY
+
 # uid 0 bypasses DAC, so every "unwritable directory" scenario below silently stops testing
 # what it claims to: root writes to a 0500 dir happily and the installer's refusal path is
 # never reached. Run as root the suite reports 5 false failures — which reads as a broken
@@ -555,6 +560,48 @@ check "an rc file putting /usr/local/bin on PATH does not count for \$HOME/bin" 
 check "and re-running still adds that line exactly once" \
   test "$(grep -c 'HOME/bin:' "$home/.zshrc")" = "1"
 
+# A folder the user chose, beside a varsafe they already run, holds a second copy: `VARSAFE_VERSION=…
+# VARSAFE_INSTALL_DIR=…` keeps an older version around. Piped installs answer yes to the PATH
+# question, so that copy quietly became the one every new terminal found.
+fake_varsafe() { mkdir -p "$1"; printf '#!/bin/sh\necho ok\n' > "$1/varsafe"; chmod +x "$1/varsafe"; }
+# Installs into $2 for HOME=$1, on a PATH where the varsafe in $3 is found first, from shell $4.
+configure_beside() {
+  ( export HOME="$1" SHELL="${4:-/bin/zsh}"; unset ZDOTDIR
+    . "$REPO_ROOT/install.sh"
+    PATH="$3:$path_box"
+    INSTALL_DIR="$2"
+    configure_path ) </dev/null 2>&1
+}
+found_by_new_terminal() { ( export HOME="$1"; PATH=/usr/bin:/bin; . "$1/.zshrc"; command -v varsafe ) 2>/dev/null; }
+home="$WORK/home-beside"; fake_varsafe "$home/.varsafe/bin"; fake_varsafe "$home/varsafe-8.1.1"
+printf '# Varsafe CLI\nexport PATH="$HOME/.varsafe/bin:$PATH"\n' > "$home/.zshrc"
+rc_before=$(cat "$home/.zshrc")
+out=$(configure_beside "$home" "$home/varsafe-8.1.1" "$home/.varsafe/bin")
+check "a second copy in a folder of one's own leaves the shell file alone" \
+  test "$(cat "$home/.zshrc")" = "$rc_before"
+check "so a new terminal still finds the first copy" \
+  test "$(found_by_new_terminal "$home")" = "$home/.varsafe/bin/varsafe"
+check "and the line that would make the second one the main copy is printed" \
+  grep -qF 'export PATH="$HOME/varsafe-8.1.1:$PATH"' <<<"$out"
+check "with a word on which copy is the main one, and no warning about a copy that was asked for" \
+  test "$(grep -c "main varsafe is still $home/.varsafe/bin/varsafe" <<<"$out")$(grep -c "shadowed" <<<"$out")" = "10"
+
+out=$(configure_beside "$home" "$home/varsafe-8.1.1" "$home/.varsafe/bin" /bin/tcsh)
+check "from a shell it has no config file for, the installer does not claim to have left one alone" \
+  not grep -q "not changed" <<<"$out"
+
+printf 'export PATH="$HOME/varsafe-8.1.1:$PATH"\n' >> "$home/.zshrc"
+out=$(configure_beside "$home" "$home/varsafe-8.1.1" "$home/.varsafe/bin")
+check "once that line is there, the installer says so instead of printing it again" \
+  grep -q "PATH already configured" <<<"$out"
+
+# The default folder is the main copy by definition: it still takes over from any other.
+home="$WORK/home-takeover"; fake_varsafe "$home/old/bin"; fake_varsafe "$home/.varsafe/bin"
+printf 'export PATH="$HOME/old/bin:$PATH"\n' > "$home/.zshrc"
+configure_beside "$home" "$home/.varsafe/bin" "$home/old/bin" >/dev/null
+check "an install in the default folder still takes over from another varsafe" \
+  test "$(found_by_new_terminal "$home")" = "$home/.varsafe/bin/varsafe"
+
 # rc file content -> whether the DEFAULT directory counts as already on PATH there.
 default_counts() {
   local home="$WORK/home-default-$1"; rm -rf "$home"; mkdir -p "$home"
@@ -608,7 +655,7 @@ check "installer pins a release signing key" test -n "$install_key"
 # The updater's copy of the key lives in the CLI source, which the public installer repository
 # deliberately does not carry. Assert it where both halves exist, and say why where they do not —
 # the private pipeline runs this suite with REQUIRE_FULL_COVERAGE, so the skip fails there.
-cli_key_source="$REPO_ROOT/packages/cli/src/system/release-signature.ts"
+cli_key_source="$REPO_ROOT/packages/cli/src/system/infrastructure/release-signature.adapter.ts"
 if [[ ! -f "$cli_key_source" ]]; then
   skip "installer/updater key match: the CLI source is not part of this repository"
 else
@@ -853,7 +900,7 @@ platform_case() {
     case "$machine" in x86_64|amd64) cli_arch=x64 ;; *) cli_arch=arm64 ;; esac
     case "$os" in Darwin) cli_platform=darwin ;; *) cli_platform=linux ;; esac
     cli_name=$(cd "$REPO_ROOT" && bun -e "
-      const { releaseArtifactName } = await import('./packages/cli/src/shared/domain/release-target.ts');
+      const { releaseArtifactName } = await import('./packages/cli/src/platform/host/release-target.policy.ts');
       console.log(releaseArtifactName({ platform: '$cli_platform', arch: '$cli_arch', isMusl: $([[ "$libc" == musl && "$os" != Darwin ]] && echo true || echo false) }));
     " 2>/dev/null)
     # Compare what the installer ACTUALLY resolved, not what this row expects: comparing the
@@ -1234,6 +1281,17 @@ else
   out=$(e2e_run "$home" "$e2e/cdn"); rc=$?
   check "re-running over an install succeeds" test "$rc" -eq 0
   check "and leaves exactly one PATH line" test "$(grep -c '.varsafe/bin' "$home/.bashrc")" = "1"
+
+  # The documented way to keep a second version, from a terminal that already finds the first.
+  beside="$WORK/e2e-beside"; fake_varsafe "$beside/.varsafe/bin"
+  printf 'export PATH="$HOME/.varsafe/bin:$PATH"\n' > "$beside/.bashrc"
+  rc_before=$(cat "$beside/.bashrc")
+  out=$(e2e_run "$beside" "$e2e/cdn" VARSAFE_VERSION=9.9.9 VARSAFE_INSTALL_DIR="$beside/varsafe-9.9.9" \
+    PATH="$beside/.varsafe/bin:$PATH"); rc=$?
+  check "a second copy installs beside the first, end to end" test "$rc" -eq 0
+  check "the new copy runs, and the first one is untouched" \
+    test "$("$beside/varsafe-9.9.9/varsafe"), $("$beside/.varsafe/bin/varsafe")" = "9.9.9, ok"
+  check "and the shell file is as it was" test "$(cat "$beside/.bashrc")" = "$rc_before"
 
   # A cpuinfo that reports none of the x86-64-v2 flags (a filtered one, in a container) on a CPU
   # whose binary runs fine: no refusal, because what decides is whether the binary runs.

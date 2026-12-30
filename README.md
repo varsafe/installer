@@ -33,7 +33,7 @@ here only after it has passed review there.
 ## Installing a specific version
 
 ```sh
-curl -fsSL https://varsafe.dev/install.sh | VARSAFE_VERSION=7.2.32 bash
+curl -fsSL https://varsafe.dev/install.sh | VARSAFE_VERSION=8.2.1 bash
 ```
 
 The variable goes on `bash`, the command that runs the installer: placed before `curl`, it would
@@ -43,7 +43,13 @@ Useful for pinning in CI, or for putting a known-good version back. The value is
 version before it is used, so it cannot walk out of the release path, and the signed manifest must
 name that exact version: a pinned install gets the release it asked for, or nothing.
 
-Choose the directory with `VARSAFE_INSTALL_DIR`, as an absolute path (default `~/.varsafe/bin`).
+Choose the directory with `VARSAFE_INSTALL_DIR`, as an absolute path (default `~/.varsafe/bin`). Both
+together keep a second version beside your main one: when a varsafe is already on your `PATH`, the
+installer leaves your shell's config file alone and prints the line that would put the new one first.
+
+```sh
+curl -fsSL https://varsafe.dev/install.sh | VARSAFE_VERSION=8.1.1 VARSAFE_INSTALL_DIR="$HOME/varsafe-8.1.1" bash
+```
 
 ## Running the tests
 

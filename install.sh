@@ -165,7 +165,7 @@ detect_platform() {
   fi
 
   # Every Linux arch ships separate glibc and musl builds; pick by detected libc. Must stay in
-  # lockstep with releaseArtifactName() in packages/cli/src/shared/domain/release-target.ts —
+  # lockstep with releaseArtifactName() in packages/cli/src/platform/host/release-target.policy.ts —
   # this picks the FIRST install, that one names the artifact for every `varsafe update`
   # afterwards, and a disagreement means an update fetches a build the host cannot run.
   if [[ "$os" == "linux" ]] && is_musl; then
@@ -338,7 +338,7 @@ compute_sha256() {
 
 # Base64 of the raw 32-byte Ed25519 release-signing public key.
 #
-# MUST equal RELEASE_SIGNING_PUBLIC_KEY in packages/cli/src/system/release-signature.ts — the key
+# MUST equal RELEASE_SIGNING_PUBLIC_KEY in packages/cli/src/system/infrastructure/release-signature.adapter.ts — the key
 # `varsafe update` already verifies against. scripts/test-install-sh.sh asserts the two are equal,
 # because a drift here silently downgrades every first install to unverified.
 RELEASE_SIGNING_PUBLIC_KEY="EfoDKBmV+FppWbpf9LSH+oQ3JohiMmyz8q+KmsV4hOQ="
@@ -525,7 +525,7 @@ resolve_version() {
     if ! is_version "$VARSAFE_VERSION"; then
       error "VARSAFE_VERSION is not a version: '${VARSAFE_VERSION}'.
 
-Use a released version such as VARSAFE_VERSION=7.2.32 (no leading v), or leave it unset to install the latest."
+Use a released version such as VARSAFE_VERSION=8.2.2 (no leading v), or leave it unset to install the latest."
     fi
     printf '%s' "$VARSAFE_VERSION"
     return
@@ -745,6 +745,15 @@ configure_path() {
   local found
   found=$(command -v varsafe 2>/dev/null || true)
   if [[ "$found" == "$INSTALL_DIR/varsafe" ]]; then success "varsafe is ready to use!"; return 0; fi
+
+  # A folder the user chose, beside a varsafe they already run, holds a second copy: adding it to
+  # the rc file would make it the one every new terminal finds.
+  if [[ -n "$found" && -n "$shell_rc" && "$INSTALL_DIR" != "$DEFAULT_INSTALL_DIR" ]] &&
+    ! rc_has_install_dir "$shell_rc" "$shell_name"; then
+    info "Your main varsafe is still $found: $shell_rc was not changed"
+    print_manual_instructions "$shell_name" "$shell_rc"
+    return 0
+  fi
   [[ -z "$found" ]] || warn "Another varsafe, at $found, comes first on PATH: the new $INSTALL_DIR/varsafe is shadowed"
 
   if [[ -n "$shell_rc" ]] && rc_has_install_dir "$shell_rc" "$shell_name"; then
@@ -783,8 +792,8 @@ print_manual_instructions() {
   local shell_name="$1" shell_rc="$2"
 
   echo ""
-  printf '%sTo add varsafe to your PATH, add this line to %s:%s\n\n' \
-    "$YELLOW" "${shell_rc:-your shell config file}" "$NC"
+  printf '%sTo put %s first on your PATH, add this line to %s:%s\n\n' \
+    "$YELLOW" "$INSTALL_DIR" "${shell_rc:-your shell config file}" "$NC"
   printf '  %s%s%s\n\n' "$GREEN" "$(path_line "$shell_name")" "$NC"
 }
 

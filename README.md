@@ -22,6 +22,10 @@ here only after it has passed review there.
   (`release.json.sig`, checked with `openssl pkeyutl`). The installer verifies the manifest before
   it downloads the binary, then checks the binary's SHA-256 against it. The public key is pinned in
   `install.sh` in both encodings, and the test suite asserts they are the same 32 bytes.
+- **It checks which release is the latest.** Without `VARSAFE_VERSION`, it asks the server for the
+  latest version, then requires varsafe's signature on that answer (`latest.sshsig` or `latest.sig`,
+  beside the release) before it requests anything else. A server that names an old release as the
+  latest is refused, unless that release was the latest once: it keeps its signature.
 - **It refuses rather than guesses.** A checksum mismatch, a signature that does not verify, a
   truncated download, an unsupported architecture, a directory it cannot write — each is a refusal
   with the reason, and nothing is installed.

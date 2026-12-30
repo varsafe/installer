@@ -704,6 +704,18 @@ LIBRESSL
   chmod +x "$1/openssl"
 }
 
+# Stands in for an ssh-keygen older than SSHSIG (OpenSSH before 8.1).
+plant_old_ssh_keygen() {
+  cat > "$1/ssh-keygen" <<'OLDSSH'
+#!/bin/sh
+case "$1" in
+  -Y) echo "ssh-keygen: unknown option -- Y" >&2; exit 255 ;;
+esac
+exit 0
+OLDSSH
+  chmod +x "$1/ssh-keygen"
+}
+
 # Runs verify_manifest for the 9.9.9 fixture with PATH set to exactly $1, the pinned raw key
 # replaced by $2 and, when given, the OpenSSH key by $3. Prints what it said, then the checksum the
 # manifest yielded — so a case can assert what verification produced, not only that it did not
@@ -739,9 +751,8 @@ check "and it still refuses to install (no unverified fallback)" \
 # good release after a bad one — and no way for CI to prove a just-published version installs
 # BEFORE flipping `latest` to it. The pinned value lands in a CDN URL path, so it is validated.
 # ---------------------------------------------------------------------------
-printf '7.0.0\n' > "$WORK/version-latest.txt"
 version_box=$(tool_sandbox "$WORK/box-version")
-fake_cdn "$version_box" latest/version.txt "$WORK/version-latest.txt"
+fake_cdn "$version_box"
 
 resolved_version() {
   ( PATH="$1"; export VARSAFE_VERSION="$2"; . "$REPO_ROOT/install.sh"
@@ -749,8 +760,6 @@ resolved_version() {
     resolve_version ) 2>&1
 }
 
-check "with no pin, the latest version is installed" \
-  test "$(resolved_version "$version_box" "")" = "7.0.0"
 check "a pinned version is installed instead of latest" \
   test "$(resolved_version "$version_box" "7.2.32")" = "7.2.32"
 check "a pinned prerelease is accepted" \
@@ -772,6 +781,18 @@ fake_cdn "$portal_box" latest/version.txt "$WORK/version-portal.txt"
 out=$(resolved_version "$portal_box" "")
 check "a latest pointer that is not a version is refused, naming the likely cause" \
   grep -q "did not return a version" <<<"$out"
+
+# A minimal container may have no ssh-keygen and an openssl that cannot check Ed25519. Nothing is wrong
+# with the release there, so the message must not say that varsafe did not sign it.
+printf '7.0.0\n' > "$WORK/version-latest.txt"
+bare_box=$(tool_sandbox "$WORK/box-bare")
+plant_libressl "$bare_box"
+fake_cdn "$bare_box" latest/version.txt "$WORK/version-latest.txt"
+out=$(resolved_version "$bare_box" ""); rc=$?
+check "without a pin, a machine with no verifier is told what to install" \
+  grep -q "ssh-keygen: not installed" <<<"$out"
+check "and not that the latest is unsigned" not grep -q "has not signed" <<<"$out"
+check "and gets no version to install" test "$rc" -ne 0
 
 # The resolver is not the wiring. `main` could go back to fetching `latest` regardless, and every
 # case above would still pass while a pinned install quietly fetched `latest`, which is the whole
@@ -1055,8 +1076,10 @@ else
   # An empty signature is the shape a missing CDN object takes.
   : > "$sig_dir/empty.b64"
   d=$(serve "$sig_dir/empty.b64" "$sig_dir/release.json")
-  run_verify "$d" "$test_pub"
-  check "a missing or empty signature is REFUSED (no unsigned fallback)" test $? -ne 0
+  out=$(verify_with "$d:$PATH" "$test_pub"); rc=$?
+  check "a missing or empty signature is REFUSED (no unsigned fallback)" test "$rc" -ne 0
+  check "as missing, not as tampered with" \
+    grep -q "Could not fetch release.json.sig for v9.9.9" <<<"$out"
 
   # -------------------------------------------------------------------------
   # SSHSIG: the verifier a stock machine already has
@@ -1091,6 +1114,14 @@ else
     out=$(verify_with "$ssh_box" "$test_pub" "$test_ssh_pub")
     check "a machine with ssh-keygen and no openssl verifies a correctly signed release" \
       grep -q "SHA256:$payload_sha" <<<"$out"
+
+    # Releases before 7.2.32 publish only the raw signature, which a stock Mac cannot check.
+    old_release_box=$(tool_sandbox "$WORK/box-old-release" ssh-keygen)
+    plant_libressl "$old_release_box"
+    serve_signed "$old_release_box" "$sig_dir/release.json"
+    out=$(verify_with "$old_release_box" "$test_pub" "$test_ssh_pub")
+    check "a stock Mac is told what to install for a release that has no OpenSSH signature" \
+      grep -q "this release publishes no SSHSIG signature" <<<"$out"
 
     # A genuinely signed manifest for ANOTHER version, served where the requested one belongs:
     # the signature verifies, and only the version it signs gives the substitution away.
@@ -1133,14 +1164,7 @@ else
     # OpenSSH older than SSHSIG (RHEL/CentOS era) has ssh-keygen but no `-Y`. That is a verifier
     # this machine does not have, not evidence about the release: the raw signature still verifies.
     old_ssh_box=$(tool_sandbox "$WORK/box-old-ssh" openssl)
-    cat > "$old_ssh_box/ssh-keygen" <<'OLDSSH'
-#!/bin/sh
-case "$1" in
-  -Y) echo "ssh-keygen: unknown option -- Y" >&2; exit 255 ;;
-esac
-exit 0
-OLDSSH
-    chmod +x "$old_ssh_box/ssh-keygen"
+    plant_old_ssh_keygen "$old_ssh_box"
     serve_signed "$old_ssh_box" "$sig_dir/release.json" "$ssh_dir/release.json.sshsig" \
       "$sig_dir/sig.b64"
     old_ssh_out=$(verify_with "$old_ssh_box" "$test_pub" "$test_ssh_pub")
@@ -1206,8 +1230,8 @@ check "a binary the system cannot load is refused with a possible cause" \
 # the binary is fetched, that a refusal installs nothing and leaves nothing behind, and that a re-run
 # converges instead of accumulating.
 #
-# The release key is pinned in install.sh, so these run a copy with a throwaway key in its place,
-# checked to differ from install.sh in that line and no other.
+# The release key is pinned in install.sh in two forms, so these run a copy with throwaway keys in
+# their place, checked to differ from install.sh in those two lines and no other.
 # ---------------------------------------------------------------------------
 if ! command -v ssh-keygen >/dev/null 2>&1 || ssh-keygen -Y verify 2>&1 | grep -qi "unknown option"; then
   skip "end-to-end installs: no ssh-keygen with -Y to sign the fixtures (needs OpenSSH 8.1+)"
@@ -1215,15 +1239,18 @@ else
   e2e="$WORK/e2e"; mkdir -p "$e2e/tmp"
   ssh-keygen -q -t ed25519 -N '' -C 'installer-e2e' -f "$e2e/key"
   e2e_installer="$e2e/install.sh"
-  sed "s|^RELEASE_SIGNING_SSH_PUBLIC_KEY=.*|RELEASE_SIGNING_SSH_PUBLIC_KEY=\"$(cut -d' ' -f1,2 < "$e2e/key.pub")\"|" \
+  sed -e "s|^RELEASE_SIGNING_SSH_PUBLIC_KEY=.*|RELEASE_SIGNING_SSH_PUBLIC_KEY=\"$(cut -d' ' -f1,2 < "$e2e/key.pub")\"|" \
+    -e "s|^RELEASE_SIGNING_PUBLIC_KEY=.*|RELEASE_SIGNING_PUBLIC_KEY=\"$test_pub\"|" \
     "$REPO_ROOT/install.sh" > "$e2e_installer"
   # Compared without diff, whose default output format differs between GNU and BusyBox.
-  key_line='^RELEASE_SIGNING_SSH_PUBLIC_KEY='
-  only_key_differs() {
-    [[ "$(grep -v "$key_line" "$REPO_ROOT/install.sh")" == "$(grep -v "$key_line" "$e2e_installer")" ]] &&
-      [[ "$(grep "$key_line" "$REPO_ROOT/install.sh")" != "$(grep "$key_line" "$e2e_installer")" ]]
+  only_keys_differ() {
+    local pins='^RELEASE_SIGNING_PUBLIC_KEY=|^RELEASE_SIGNING_SSH_PUBLIC_KEY=' pin
+    for pin in RELEASE_SIGNING_PUBLIC_KEY RELEASE_SIGNING_SSH_PUBLIC_KEY; do
+      [[ "$(grep "^$pin=" "$REPO_ROOT/install.sh")" != "$(grep "^$pin=" "$e2e_installer")" ]] || return 1
+    done
+    [[ "$(grep -Ev "$pins" "$REPO_ROOT/install.sh")" == "$(grep -Ev "$pins" "$e2e_installer")" ]]
   }
-  check "the end-to-end installer differs from install.sh only in its pinned key" only_key_differs
+  check "the end-to-end installer differs from install.sh only in its pinned keys" only_keys_differ
 
   # A binary that runs anywhere and reports the version it claims to be, and one that does not match.
   printf '#!/bin/sh\necho 9.9.9\n' > "$e2e/varsafe"
@@ -1231,7 +1258,17 @@ else
   printf '9.9.9\n' > "$e2e/version.txt"
   e2e_artifacts="varsafe-linux-x64 varsafe-linux-x64-musl varsafe-linux-arm64 varsafe-linux-arm64-musl varsafe-darwin-x64 varsafe-darwin-arm64"
 
-  # A signed release directory: release.json for version $2 listing $3's checksum for every artifact.
+  # e2e_sign <file> [<OpenSSH key> [<PEM key>]]: <file>.sshsig, and <file>.sig where this host can
+  # make that form.
+  e2e_sign() {
+    ssh-keygen -Y sign -q -n varsafe-release@varsafe.dev -f "${2:-$e2e/key}" "$1"
+    mv "$1.sig" "$1.sshsig"
+    [[ -s "$sig_dir/sig.b64" ]] || return 0
+    openssl pkeyutl -sign -inkey "${3:-$sig_dir/key.pem}" -rawin -in "$1" -out "$1.raw" 2>/dev/null
+    openssl base64 -A -in "$1.raw" -out "$1.sig"
+  }
+  # A signed release directory: release.json for version $2 listing $3's checksum for every artifact,
+  # and the signatures that name $2 the latest.
   e2e_release() {
     local dir="$1" version="$2" sha name sep=""
     sha=$(sha256_portable "$3")
@@ -1241,14 +1278,23 @@ else
       for name in $e2e_artifacts; do printf '%s"%s":"%s"' "$sep" "$name" "$sha"; sep=","; done
       printf '}}\n'
     } > "$dir/release.json"
-    ssh-keygen -Y sign -q -n varsafe-release@varsafe.dev -f "$e2e/key" "$dir/release.json"
-    mv "$dir/release.json.sig" "$dir/release.json.sshsig"
+    e2e_sign "$dir/release.json"
+    printf 'varsafe-cli latest %s\n' "$version" > "$dir/latest"
+    e2e_sign "$dir/latest"
+  }
+  # The CDN in $1 was asked for exactly the paths that follow, in that order.
+  asked_only() {
+    local requests="$1/requests" path expected=""; shift
+    for path in "$@"; do expected+="https://releases.varsafe.dev/cli/$path"$'\n'; done
+    test "$(cat "$requests")" = "${expected%$'\n'}"
   }
   # A CDN in $1 serving latest=9.9.9, release directory $2 under /v9.9.9/, and binary $3.
   e2e_cdn() {
     local dir="$1" rel="$2" bin="$3" name routes=()
-    routes=(latest/version.txt "$e2e/version.txt" v9.9.9/release.json "$rel/release.json"
-      v9.9.9/release.json.sshsig "$rel/release.json.sshsig")
+    routes=(latest/version.txt "$e2e/version.txt" v9.9.9/release.json "$rel/release.json")
+    for name in release.json.sshsig release.json.sig latest.sshsig latest.sig; do
+      if [[ -e "$rel/$name" ]]; then routes+=("v9.9.9/$name" "$rel/$name"); fi
+    done
     for name in $e2e_artifacts; do routes+=("v9.9.9/$name" "$bin"); done
     fake_cdn "$dir" "${routes[@]}"
   }
@@ -1272,7 +1318,7 @@ else
   e2e_cdn "$e2e/cdn" "$e2e/rel" "$e2e/varsafe"
   home="$WORK/e2e-home"
   out=$(e2e_run "$home" "$e2e/cdn"); rc=$?
-  check "a signed release installs end to end" test "$rc" -eq 0
+  check "with no pin, the release varsafe signed as its latest installs end to end" test "$rc" -eq 0
   check "the installed binary runs and is the version installed" \
     test "$("$home/.varsafe/bin/varsafe" --version 2>/dev/null)" = "9.9.9"
   check "the install reports the version it put in place" \
@@ -1319,21 +1365,122 @@ else
 
   # A genuinely signed manifest for an older release, served where 9.9.9's belongs.
   e2e_release "$e2e/rel-older" 9.9.8 "$e2e/varsafe"
-  e2e_cdn "$e2e/cdn-replay" "$e2e/rel-older" "$e2e/varsafe"
+  mkdir -p "$e2e/rel-replay"
+  cp "$e2e/rel-older/release.json"* "$e2e/rel/latest.s"* "$e2e/rel-replay/"
+  e2e_cdn "$e2e/cdn-replay" "$e2e/rel-replay" "$e2e/varsafe"
   out=$(e2e_run "$WORK/e2e-replay" "$e2e/cdn-replay")
   check "an older signed release served as 9.9.9 is refused" grep -q "is for version '9.9.8'" <<<"$out"
-  check "and its binary is never downloaded" not grep -q '/varsafe-' "$e2e/cdn-replay/requests"
+  check "and its binary is never downloaded" asked_only "$e2e/cdn-replay" latest/version.txt \
+    v9.9.9/latest.sshsig v9.9.9/release.json v9.9.9/release.json.sshsig
 
   # A manifest altered after signing: refused before the binary is fetched, so a machine is never
   # made to download 90 MB for a release it was always going to reject.
   mkdir -p "$e2e/rel-tampered"
   sed 's/"version":"9.9.9"/"version":"9.9.9" /' "$e2e/rel/release.json" > "$e2e/rel-tampered/release.json"
-  cp "$e2e/rel/release.json.sshsig" "$e2e/rel-tampered/"
+  cp "$e2e/rel/release.json.s"* "$e2e/rel/latest.s"* "$e2e/rel-tampered/"
   e2e_cdn "$e2e/cdn-tampered" "$e2e/rel-tampered" "$e2e/varsafe"
   out=$(e2e_run "$WORK/e2e-tampered" "$e2e/cdn-tampered"); rc=$?
   check "a manifest altered after signing is refused as tampered" grep -q "tampered" <<<"$out"
-  check "before the binary is downloaded" not grep -q '/varsafe-' "$e2e/cdn-tampered/requests"
+  check "before the binary is downloaded" asked_only "$e2e/cdn-tampered" latest/version.txt \
+    v9.9.9/latest.sshsig v9.9.9/release.json v9.9.9/release.json.sshsig
   check "and nothing is installed" not test -e "$WORK/e2e-tampered/.varsafe/bin/varsafe"
+
+  # version.txt says which release is the latest, and nothing signs it: whoever can write to the bucket
+  # can name an old release with a known hole, whose manifest is genuinely signed. Without a pin, only
+  # a release varsafe signed as the latest installs.
+  #
+  # latest_run <case> <release directory> [<plant>...]: an unpinned run over a working varsafe, on a
+  # machine whose ssh-keygen or openssl the plants replace, or with only the tools in $latest_path.
+  latest_run() {
+    latest_home="$WORK/e2e-latest-$1" latest_cdn="$e2e/cdn-latest-$1"
+    e2e_cdn "$latest_cdn" "$2" "$e2e/varsafe"
+    fake_varsafe "$latest_home/.varsafe/bin"
+    shift 2
+    while [[ $# -gt 0 ]]; do "$1" "$latest_cdn"; shift; done
+    out=$(e2e_run "$latest_home" "$latest_cdn" PATH="${latest_path:-$PATH}"); rc=$?
+  }
+  latest_installed() { test "$rc, $("$latest_home/.varsafe/bin/varsafe")" = "0, 9.9.9"; }
+  refused_as_unsigned() { grep -q "varsafe has not signed v9.9.9 as its latest release" <<<"$out"; }
+  # Refused with the varsafe already there still in place, and after nothing but the requests named.
+  nothing_but() {
+    test "$rc" -ne 0 && test "$("$latest_home/.varsafe/bin/varsafe")" = "ok" &&
+      asked_only "$latest_cdn" latest/version.txt "$@"
+  }
+  # A copy of the good release with only the latest signatures named, taken from directory $2.
+  release_with_latest() {
+    local dir="$1" from="$2" name; shift 2
+    mkdir -p "$dir"; cp "$e2e/rel/release.json"* "$dir/"
+    for name in "$@"; do if [[ -e "$from/$name" ]]; then cp "$from/$name" "$dir/"; fi; done
+  }
+  # Another key, in both forms, signing the right line.
+  ssh-keygen -q -t ed25519 -N '' -C 'impostor' -f "$e2e/impostor"
+  mkdir -p "$e2e/by-impostor"; cp "$e2e/rel/latest" "$e2e/by-impostor/"
+  e2e_sign "$e2e/by-impostor/latest" "$e2e/impostor" "$sig_dir/other.pem"
+
+  release_with_latest "$e2e/rel-other-key" "$e2e/rel" latest.sig
+  cp "$e2e/by-impostor/latest.sshsig" "$e2e/rel-other-key/"
+  latest_run other-key "$e2e/rel-other-key"
+  check "a latest that another key signed is refused, whatever the raw signature beside it says" \
+    refused_as_unsigned
+  check "before anything else is requested" nothing_but v9.9.9/latest.sshsig
+
+  # Pasted as printed, with an installer that says which version reached it.
+  mkdir -p "$e2e/pasted"; chmod 755 "$e2e/pasted"
+  printf '#!/bin/sh\necho "echo installing \\$VARSAFE_VERSION"\n' > "$e2e/pasted/curl"; chmod +x "$e2e/pasted/curl"
+  pasted=$(cd "$e2e/pasted" && PATH="$e2e/pasted:$PATH" "$BASH" -c \
+    "$(sed -n 's/^.*\(curl -fsSL https:.*\)$/\1/p' <<<"$out")" 2>&1)
+  check "the refusal gives a command that installs a version by name, and it runs as printed" \
+    grep -qE '^installing [0-9]+\.[0-9]+\.[0-9]+$' <<<"$pasted"
+
+  release_with_latest "$e2e/rel-other-version" "$e2e/rel-older" latest.sshsig latest.sig
+  latest_run other-version "$e2e/rel-other-version"
+  check "a signature that names another version the latest is refused" refused_as_unsigned
+  check "before anything else is requested" nothing_but v9.9.9/latest.sshsig
+
+  release_with_latest "$e2e/rel-unsigned-latest" "$e2e/rel"
+  latest_run stock-mac "$e2e/rel-unsigned-latest" plant_libressl
+  check "on a stock Mac, a latest nobody signed is refused as that, not as something to install" \
+    refused_as_unsigned
+  check "before anything else is requested" nothing_but v9.9.9/latest.sshsig
+  BASH_POSIX_FLAGS=1 latest_run stock-mac-sh "$e2e/rel-unsigned-latest" plant_libressl
+  check "and so it is under macOS's /bin/sh" refused_as_unsigned
+  check "with nothing else requested" nothing_but v9.9.9/latest.sshsig
+
+  latest_run no-verifier "$e2e/rel" plant_libressl plant_old_ssh_keygen
+  check "a machine that can check no signature is told so, not that the latest is unsigned" \
+    grep -q "Cannot verify the release signature on this machine" <<<"$out"
+  check "before anything else is requested" nothing_but v9.9.9/latest.sshsig
+
+  e2e_cdn "$e2e/cdn-pinned" "$e2e/rel-unsigned-latest" "$e2e/varsafe"
+  out=$(e2e_run "$WORK/e2e-pinned" "$e2e/cdn-pinned" VARSAFE_VERSION=9.9.9); rc=$?
+  check "a version named by the user installs whether or not varsafe signed it as the latest" \
+    test "$rc" -eq 0
+  check "and nothing asks which one is" not grep -q "latest" "$e2e/cdn-pinned/requests"
+
+  if [[ ! -s "$sig_dir/sig.b64" ]]; then
+    skip "raw signatures of the latest: no raw signature fixture on this host"
+  else
+    latest_run raw-old-ssh "$e2e/rel" plant_old_ssh_keygen
+    check "with OpenSSL 3 and an old ssh-keygen, the latest varsafe signed installs" latest_installed
+    latest_path=$(tool_sandbox "$WORK/box-openssl-only" openssl mv) \
+      latest_run raw-no-ssh "$e2e/rel"
+    check "with OpenSSL 3 and no ssh-keygen, too" latest_installed
+    check "without asking for the form it cannot check" not grep -q sshsig "$latest_cdn/requests"
+    release_with_latest "$e2e/rel-raw-only" "$e2e/rel" latest.sig
+    latest_run raw-only "$e2e/rel-raw-only"
+    check "with both tools, a latest signed only in the raw form installs" latest_installed
+
+    release_with_latest "$e2e/rel-raw-other-key" "$e2e/by-impostor" latest.sig
+    latest_run raw-other-key "$e2e/rel-raw-other-key"
+    check "a raw signature another key made is refused" refused_as_unsigned
+    check "before anything else is requested" nothing_but v9.9.9/latest.sshsig v9.9.9/latest.sig
+    latest_run raw-other-version "$e2e/rel-other-version" plant_old_ssh_keygen
+    check "a raw signature that names another version the latest is refused" refused_as_unsigned
+    check "before anything else is requested" nothing_but v9.9.9/latest.sshsig v9.9.9/latest.sig
+    latest_run raw-unsigned "$e2e/rel-unsigned-latest"
+    check "a latest nobody signed is refused" refused_as_unsigned
+    check "before anything else is requested" nothing_but v9.9.9/latest.sshsig v9.9.9/latest.sig
+  fi
 
   # A pinned version that was never published has no manifest: say so, before any binary.
   e2e_cdn "$e2e/cdn-missing" "$e2e/rel" "$e2e/varsafe"

@@ -386,6 +386,84 @@ describe_verifiers() {
   echo "  openssl: $(command -v openssl) reports \"$(openssl version 2>&1 | head -1)\", which cannot verify Ed25519 signatures (needs OpenSSL 3)"
 }
 
+# Checks that the varsafe release key signed the file $1, whose signatures release v$3 publishes as
+# $2.sshsig (for OpenSSH) and $2.sig (for OpenSSL 3). $4 is what to say when there is no signature to
+# check, and $5 when there is one and it is not ours.
+#
+# Fail-closed: no capable verifier, a missing signature, or one that does not verify all abort the
+# install rather than falling back to the unsigned path.
+verify_signature() {
+  local signed="$1" name="$2" version="$3" missing="$4" refusal="$5"
+  local published="${RELEASES_URL}/v${version}/${name}" signature="${WORK_DIR}/${name}"
+  # Why the SSHSIG path did not produce a verdict, for the diagnosis if nothing else can either:
+  # "missing" (this release publishes none), "unsupported" (OpenSSH older than SSHSIG), "none".
+  local sshsig_state="missing"
+
+  # SSHSIG first: it needs only OpenSSH, which a fresh machine already has. A release that
+  # publishes no .sshsig (everything before cli-v7.2.32) falls through to the OpenSSL path; a
+  # .sshsig that does NOT verify is a definitive refusal, never a reason to try another verifier.
+  if command -v ssh-keygen &>/dev/null &&
+    download "${published}.sshsig" "${signature}.sshsig" 2>/dev/null &&
+    [[ -s "${signature}.sshsig" ]]; then
+    sshsig_state="none"
+    printf '%s %s\n' "$RELEASE_SIGNING_IDENTITY" "$RELEASE_SIGNING_SSH_PUBLIC_KEY" \
+      > "${WORK_DIR}/allowed_signers"
+    local ssh_error
+    if ssh_error=$(ssh-keygen -Y verify -f "${WORK_DIR}/allowed_signers" \
+      -I "$RELEASE_SIGNING_IDENTITY" -n "$RELEASE_SIGNING_IDENTITY" \
+      -s "${signature}.sshsig" < "$signed" 2>&1 >/dev/null); then
+      return 0
+    elif [[ "$ssh_error" == *"unknown option"* || "$ssh_error" == *"illegal option"* ]]; then
+      # OpenSSH predating SSHSIG (before 8.1). That is a verifier this machine does not have, not
+      # a verdict on the release: the raw signature below still decides.
+      sshsig_state="unsupported"
+    else
+      error "$refusal"
+    fi
+  fi
+
+  # Assemble a PEM from the raw 32 bytes. An Ed25519 SubjectPublicKeyInfo is a fixed 12-byte
+  # prefix plus the key; 12 is a multiple of 3, so the prefix base64-encodes to exactly 16
+  # characters with no padding and simply concatenates. Pure text assembly — no xxd, no \xNN
+  # escapes. Same construction as the release pipeline's own verification step.
+  printf -- "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA%s\n-----END PUBLIC KEY-----\n" \
+    "$RELEASE_SIGNING_PUBLIC_KEY" > "${WORK_DIR}/pub.pem"
+
+  local openssl_bin="" candidate
+  for candidate in openssl openssl3; do
+    openssl_can_verify_ed25519 "$candidate" "${WORK_DIR}/pub.pem" && { openssl_bin="$candidate"; break; }
+  done
+
+  # No capable verifier is NOT evidence of tampering, and saying so sent every stock-macOS user a
+  # security warning about a release that was fine. Say what is missing, and install nothing.
+  if [[ -z "$openssl_bin" ]]; then
+    # An old manifest may have only the raw form, but every latest has had both since 8.3.0: when
+    # ssh-keygen finds nothing to check, this machine is not what is missing something.
+    if [[ "$name" == latest && "$sshsig_state" == missing ]] && command -v ssh-keygen &>/dev/null; then
+      error "$missing"
+    fi
+    error "Cannot verify the release signature on this machine — nothing was installed.
+
+$(describe_verifiers "$sshsig_state")
+
+Install a verifier and re-run:
+  macOS:              OpenSSH 8.1+ (ships with 10.15+), or OpenSSL 3 first on PATH
+  Debian/Ubuntu:      apt install openssh-client     (or openssl)
+  Fedora/RHEL 9+:     dnf install openssh            (or openssl)
+  RHEL/Rocky/Alma 8:  dnf install epel-release && dnf install openssl3
+  Alpine:             apk add openssh-keygen         (or openssl)"
+  fi
+
+  if ! download "${published}.sig" "${signature}.sig" || [[ ! -s "${signature}.sig" ]]; then
+    error "$missing"
+  fi
+  if ! "$openssl_bin" base64 -d -A -in "${signature}.sig" -out "${signature}.bin" >/dev/null 2>&1 ||
+    ! "$openssl_bin" pkeyutl -verify -pubin -inkey "${WORK_DIR}/pub.pem" -rawin \
+      -in "$signed" -sigfile "${signature}.bin" >/dev/null 2>&1; then
+    error "$refusal"
+  fi
+}
+
 # Verify the SIGNED release manifest for version $2 and set EXPECTED_SHA256 to the checksum it lists
 # for artifact $1 — BEFORE the binary is downloaded. A machine that cannot verify, a pinned version
 # that does not exist and a manifest that does not verify all stop here, instead of after 90 MB was
@@ -399,9 +477,6 @@ describe_verifiers() {
 # `varsafe update` has verified this way since cli-v6.0.1, and `release-cli` refuses to flip
 # `latest` unless the published signature verifies — so every release a user can reach carries one.
 # This closes the gap where the FIRST binary, the one that bootstraps that trust, was taken on faith.
-#
-# Fail-closed: no capable verifier, a missing signature, or a manifest that does not verify all
-# abort the install rather than falling back to the unsigned path.
 EXPECTED_SHA256=""
 verify_manifest() {
   local binary_name="$1" version="$2"
@@ -414,76 +489,12 @@ verify_manifest() {
   If you set VARSAFE_VERSION, check that ${version} is a published release."
   fi
 
-  local tampered="Release signature verification FAILED for v${version}.
+  verify_signature "$manifest" release.json "$version" \
+    "Could not fetch release.json.sig for v${version}; nothing was installed." \
+    "Release signature verification FAILED for v${version}.
 
 The manifest served by the CDN is not signed by the varsafe release key.
 This is what a tampered download looks like. Refusing to install."
-  # Why the SSHSIG path did not produce a verdict, for the diagnosis if nothing else can either:
-  # "missing" (this release publishes none), "unsupported" (OpenSSH older than SSHSIG), "none".
-  local verified=1 sshsig_state="missing"
-
-  # SSHSIG first: it needs only OpenSSH, which a fresh machine already has. A release that
-  # publishes no .sshsig (everything before cli-v7.2.32) falls through to the OpenSSL path; a
-  # .sshsig that does NOT verify is a definitive refusal, never a reason to try another verifier.
-  if command -v ssh-keygen &>/dev/null &&
-    download "${RELEASES_URL}/v${version}/release.json.sshsig" "${WORK_DIR}/release.json.sshsig" 2>/dev/null &&
-    [[ -s "${WORK_DIR}/release.json.sshsig" ]]; then
-    sshsig_state="none"
-    printf '%s %s\n' "$RELEASE_SIGNING_IDENTITY" "$RELEASE_SIGNING_SSH_PUBLIC_KEY" \
-      > "${WORK_DIR}/allowed_signers"
-    local ssh_error
-    if ssh_error=$(ssh-keygen -Y verify -f "${WORK_DIR}/allowed_signers" \
-      -I "$RELEASE_SIGNING_IDENTITY" -n "$RELEASE_SIGNING_IDENTITY" \
-      -s "${WORK_DIR}/release.json.sshsig" < "$manifest" 2>&1 >/dev/null); then
-      verified=0
-    elif [[ "$ssh_error" == *"unknown option"* || "$ssh_error" == *"illegal option"* ]]; then
-      # OpenSSH predating SSHSIG (before 8.1). That is a verifier this machine does not have, not
-      # a verdict on the release: the raw signature below still decides.
-      sshsig_state="unsupported"
-    else
-      error "$tampered"
-    fi
-  fi
-
-  if [[ "$verified" -ne 0 ]]; then
-    # Assemble a PEM from the raw 32 bytes. An Ed25519 SubjectPublicKeyInfo is a fixed 12-byte
-    # prefix plus the key; 12 is a multiple of 3, so the prefix base64-encodes to exactly 16
-    # characters with no padding and simply concatenates. Pure text assembly — no xxd, no \xNN
-    # escapes. Same construction as the release pipeline's own verification step.
-    printf -- "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA%s\n-----END PUBLIC KEY-----\n" \
-      "$RELEASE_SIGNING_PUBLIC_KEY" > "${WORK_DIR}/pub.pem"
-
-    local openssl_bin="" candidate
-    for candidate in openssl openssl3; do
-      openssl_can_verify_ed25519 "$candidate" "${WORK_DIR}/pub.pem" && { openssl_bin="$candidate"; break; }
-    done
-
-    # No capable verifier is NOT evidence of tampering, and saying so sent every stock-macOS user a
-    # security warning about a release that was fine. Say what is missing, and install nothing.
-    if [[ -z "$openssl_bin" ]]; then
-      error "Cannot verify the release signature on this machine — nothing was installed.
-
-$(describe_verifiers "$sshsig_state")
-
-Install a verifier and re-run:
-  macOS:              OpenSSH 8.1+ (ships with 10.15+), or OpenSSL 3 first on PATH
-  Debian/Ubuntu:      apt install openssh-client     (or openssl)
-  Fedora/RHEL 9+:     dnf install openssh            (or openssl)
-  RHEL/Rocky/Alma 8:  dnf install epel-release && dnf install openssl3
-  Alpine:             apk add openssh-keygen         (or openssl)"
-    fi
-
-    if ! download "${RELEASES_URL}/v${version}/release.json.sig" "${WORK_DIR}/sig.b64" ||
-      [[ ! -s "${WORK_DIR}/sig.b64" ]]; then
-      error "Could not fetch release.json.sig for v${version}; nothing was installed."
-    fi
-    if "$openssl_bin" base64 -d -A -in "${WORK_DIR}/sig.b64" -out "${WORK_DIR}/sig.bin" >/dev/null 2>&1 &&
-      "$openssl_bin" pkeyutl -verify -pubin -inkey "${WORK_DIR}/pub.pem" -rawin \
-        -in "$manifest" -sigfile "${WORK_DIR}/sig.bin" >/dev/null 2>&1; then
-      verified=0
-    fi
-    [[ "$verified" -eq 0 ]] || error "$tampered"
-  fi
 
   # Only now is the manifest trustworthy enough to read. Reading it whole is safe at this point:
   # its bytes are verified, and a lost trailing newline changes no value. Matched with bash regexes
@@ -525,7 +536,7 @@ resolve_version() {
     if ! is_version "$VARSAFE_VERSION"; then
       error "VARSAFE_VERSION is not a version: '${VARSAFE_VERSION}'.
 
-Use a released version such as VARSAFE_VERSION=8.2.2 (no leading v), or leave it unset to install the latest."
+Use a released version such as VARSAFE_VERSION=8.3.0 (no leading v), or leave it unset to install the latest."
     fi
     printf '%s' "$VARSAFE_VERSION"
     return
@@ -539,6 +550,15 @@ Use a released version such as VARSAFE_VERSION=8.2.2 (no leading v), or leave it
     error "${RELEASES_URL}/latest/version.txt did not return a version (got '$(printf '%s' "$version" | head -c 40)').
   A proxy or captive portal may be answering instead of the release server."
   fi
+  # version.txt is unsigned: alone, it could name an old release with a known hole, whose manifest is
+  # genuinely signed. promote-cli publishes the signature of this line before it writes version.txt.
+  printf 'varsafe-cli latest %s\n' "$version" > "${WORK_DIR}/latest"
+  local unsigned="varsafe has not signed v${version} as its latest release; nothing was installed.
+
+Try again later, and report this to security@varsafe.dev if it keeps happening.
+To install a version you choose, name it, for example:
+  curl -fsSL https://varsafe.dev/install.sh | VARSAFE_VERSION=8.3.0 bash"
+  verify_signature "${WORK_DIR}/latest" latest "$version" "$unsigned" "$unsigned"
   printf '%s' "$version"
 }
 
